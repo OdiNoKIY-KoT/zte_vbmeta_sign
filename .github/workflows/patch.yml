@@ -1,0 +1,173 @@
+name: Patch stock U-Boot and VBMeta
+
+on:
+  workflow_dispatch:
+    inputs:
+      stock_uboot_cert_pubkey:
+        description: 'Fill in the stock cert pubkey from uboot_log (clear it if you have uploaded stock uboot_log.bin to /firmware)'
+        required: false
+        default: ''
+        type: string
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Install avbtool
+        run: |
+          curl -fsSL "https://android.googlesource.com/platform/external/avb/+/refs/heads/main/avbtool.py?format=TEXT" \
+            | base64 -d | sudo tee /usr/local/bin/avbtool > /dev/null
+          sudo chmod +x /usr/local/bin/avbtool
+          avbtool version
+
+      - name: Compile sources
+        run: |
+          # Compile patcher tools
+          gcc "${{ github.workspace }}/src/patcher/uboot_patcher.c" -o "${{ github.workspace }}/uboot_patcher" -lm
+
+          # Compile gen sign vbmeta script
+          gcc "${{ github.workspace }}/src/tools/sign_vbmeta/main.c" -o "${{ github.workspace }}/generate_sign_script_for_vbmeta" -lm
+
+          # Compile bypass tools
+          gcc "${{ github.workspace }}/src/tools/Patch-Pre-Verification/bsp_sign_fxxker_for_uboot.c" -o "${{ github.workspace }}/bsp_sign_fxxker_for_uboot" -lm
+          gcc "${{ github.workspace }}/src/tools/Patch-Pre-Verification/bsp_sign_fxxker.c" -o "${{ github.workspace }}/bsp_sign_fxxker" -lm
+          gcc "${{ github.workspace }}/src/tools/unisoc_secure_boot_bypass/chsize.c" -o "${{ github.workspace }}/chsize" -lm
+
+
+
+      - name: Run patch UBoot
+        run: |
+        
+          # Single source of truth for signing VBMeta & patching U-Boot
+          CUSTOM_4096_VBMETA_KEY="${{ github.workspace }}/prebuilt/rsa4096_vbmeta.pem"
+
+          # Stock SML, VBMeta, U-Boot, uboot_log
+          STOCK_SML="${{ github.workspace }}/firmware/sml-sign.bin"
+          STOCK_VBMETA="${{ github.workspace }}/firmware/vbmeta-sign.bin"
+          STOCK_UBOOT="${{ github.workspace }}/firmware/u-boot-sign.bin"
+          UBOOT_LOG="${{ github.workspace }}/firmware/uboot_log.bin"
+
+          # Output
+          UBOOT_PATCHED="${{ github.workspace }}/u-boot-patched.bin"
+          UBOOT_PATCHED_SIGN="${{ github.workspace }}/u-boot-patched-sign.bin"
+
+          # Check required files
+          for file in "$STOCK_SML" "$STOCK_VBMETA" "$STOCK_UBOOT" "$CUSTOM_4096_VBMETA_KEY"; do
+            if [ ! -f "$file" ]; then
+              echo "::error::Required file $file not found!"
+              exit 1
+            fi
+          done
+
+          # 1. Resolve STOCK_CERT_PUBKEY (from git input or parse it from uboot_log.bin)
+          STOCK_CERT_PUBKEY="${{ github.event.inputs.stock_uboot_cert_pubkey }}"
+          STOCK_CERT_PUBKEY="${STOCK_CERT_PUBKEY//[[:space:]]/}"
+          if [ -z "$STOCK_CERT_PUBKEY" ]; then
+            echo "Stock uboot cert pubkey input is empty, parsing from uboot_log.bin..."
+            if [ ! -f "$UBOOT_LOG" ]; then
+              echo "::error::uboot_log.bin not found!"
+              exit 1
+            fi
+            STOCK_CERT_PUBKEY=$(python3 -c '
+          import re, sys
+          with open(sys.argv[1], "rb") as f:
+              data = f.read().decode("ascii", errors="ignore")
+          match = re.search(
+              r"cert_key\s*\[\d+\]\s*dumpHex:\s*32\s*bytes\s*\[\d+\]\s*([0-9a-fA-F]{32})\s*\[\d+\]\s*([0-9a-fA-F]{32})",
+              data
+          )
+          if match:
+              print((match.group(1) + match.group(2)).lower())
+          ' "$UBOOT_LOG")
+
+            if [ -z "$STOCK_CERT_PUBKEY" ]; then
+              echo "::error::Failed to extract cert_key from uboot_log.bin!"
+              exit 1
+            fi
+            echo "Extracted uboot cert pubkey from uboot_log: ${STOCK_CERT_PUBKEY}"
+          else
+            STOCK_CERT_PUBKEY="${STOCK_CERT_PUBKEY,,}"
+            echo "Using uboot cert pubkey from input: ${STOCK_CERT_PUBKEY}"
+          fi
+
+          # 2. Always use /prebuilt/rsa4096_vbmeta.pem pubkey as new uboot cert pubkey
+          avbtool extract_public_key --key "$CUSTOM_4096_VBMETA_KEY" --output /tmp/custom_pubkey.bin
+          YOUR_PUBKEY=$(sha256sum /tmp/custom_pubkey.bin | awk '{print $1}')
+          EXPECTED_PUBKEY_SHA1=$(sha1sum /tmp/custom_pubkey.bin | awk '{print $1}')
+          echo "Derived YOUR_PUBKEY SHA-256 from prebuilt .pem: ${YOUR_PUBKEY}"
+
+          # Run patcher tool
+          "${{ github.workspace }}/uboot_patcher" "$STOCK_UBOOT" "$UBOOT_PATCHED" "$STOCK_CERT_PUBKEY" "$YOUR_PUBKEY"
+
+          # Run bypass tool
+          python3 "${{ github.workspace }}/src/tools/unisoc_secure_boot_bypass/get_patch.py" "$STOCK_SML" "$UBOOT_PATCHED"
+          "${{ github.workspace }}/bsp_sign_fxxker_for_uboot" "$STOCK_SML" "$UBOOT_PATCHED" "$UBOOT_PATCHED_SIGN"
+
+          # Save to GITHUB_ENV
+          echo "CUSTOM_4096_VBMETA_KEY=$CUSTOM_4096_VBMETA_KEY" >> "$GITHUB_ENV"
+          echo "EXPECTED_PUBKEY_SHA1=$EXPECTED_PUBKEY_SHA1" >> "$GITHUB_ENV"
+          echo "UBOOT_FILE_RES=$UBOOT_PATCHED_SIGN" >> "$GITHUB_ENV"
+
+      - name: Run patch VBMeta
+        run: |
+          # Stock vbmeta
+          STOCK_VBMETA="${{ github.workspace }}/firmware/vbmeta-sign.bin"
+
+          # Output
+          VBMETA_PATCHED_SIGN="${{ github.workspace }}/vbmeta-sign-custom.img"
+
+          # Generate sign_vbmeta.sh and padding.py
+          "${{ github.workspace }}/generate_sign_script_for_vbmeta" "$STOCK_VBMETA"
+
+          if [ ! -f "sign_vbmeta.sh" ] || [ ! -f "padding.py" ]; then
+            echo "::error::sign_vbmeta.sh or padding.py is not generated!"
+            exit 1
+          fi
+
+          # Remove 'python' before avbtool make_vbmeta_image, remove all --chain_partition, and point --key to CUSTOM_4096_VBMETA_KEY
+          python3 - << 'EOF'
+          import os, re
+
+          with open("sign_vbmeta.sh", "r") as f:
+              content = f.read()
+
+          key_path = os.environ["CUSTOM_4096_VBMETA_KEY"]
+          content = re.sub(r"\bpython3?\s+(avbtool\s+make_vbmeta_image)", r"\1", content)
+          content = re.sub(r"\s*--chain_partition(?:\s+|=)\S+(?:\s*\\\n)?", " ", content)
+          content = re.sub(r"\\\s*", " ", content)
+          content = re.sub(r"--key\s+\S+", f'--key "{key_path}"', content)
+          content = re.sub(r"\s+", " ", content)
+
+          with open("sign_vbmeta.sh", "w") as f:
+              f.write(content.strip() + "\n")
+          EOF
+
+          # Show sign_vbmeta.sh script in log and run it
+          cat sign_vbmeta.sh
+          bash sign_vbmeta.sh
+
+          # Automatic verification that VBMeta is signed by the exact same key as U-Boot
+          VBMETA_PUBKEY_SHA1=$(avbtool info_image --image "$VBMETA_PATCHED_SIGN" | awk '/Public key \(sha1\):/{print $4}')
+          if [ -z "$VBMETA_PUBKEY_SHA1" ] || [ "${VBMETA_PUBKEY_SHA1,,}" != "${EXPECTED_PUBKEY_SHA1,,}" ]; then
+            echo "::error::Key mismatch! Expected SHA-1=$EXPECTED_PUBKEY_SHA1 vs VBMeta SHA-1=$VBMETA_PUBKEY_SHA1"
+            exit 1
+          fi
+          echo "Verified: U-Boot and VBMeta use the exact same key (SHA-1: $EXPECTED_PUBKEY_SHA1)"
+
+          # Run padding.py to add SPRD DHTB header to vbmeta
+          python3 padding.py
+
+          # Save to GITHUB_ENV
+          echo "VBMETA_FILE_RES=$VBMETA_PATCHED_SIGN" >> "$GITHUB_ENV"
+
+      - name: Upload result
+        uses: actions/upload-artifact@v4
+        with:
+          name: patched
+          path: |
+            ${{ env.UBOOT_FILE_RES }}
+            ${{ env.VBMETA_FILE_RES }}
